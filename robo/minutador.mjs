@@ -78,7 +78,7 @@ try {
         if (!t.cnpj) pend.push('CNPJ do fornecedor não informado no ticket.');
         else if (!t.receita) pend.push('CNPJ ' + fmtDoc(t.cnpj) + ' não encontrado na Receita (' + (t.cnpjErro || 'sem resposta') + ').');
         else if (!t.ativa) pend.push('CNPJ ' + fmtDoc(t.cnpj) + ' está com situação "' + t.receita.descricao_situacao_cadastral + '" na Receita.');
-        if (!t.empresaId) pend.push('Empresa contratante não identificada a partir de "' + (t.empresaContrato || '—') + '".');
+        if (!t.empresaId) pend.push('Empresa contratante não identificada a partir de "' + (t.empresaContrato || '—') + '"' + (t.empresaMotivo ? ': ' + t.empresaMotivo : '') + '.');
         if (!t.modeloId) pend.push('Modelo de minuta não identificado para "' + (t.tipoMinuta || '—') + '"' + (t.aditivo ? ' (aditivo)' : '') + '.');
         if (pend.length) return { pend, razao: t.receita ? t.receita.razao_social : '' };
 

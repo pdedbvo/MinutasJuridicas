@@ -1577,10 +1577,19 @@ async function buscarTicket(code, cnpjManual){
 
 function sugerirEmpresaModelo(t){
   const companies = load(K.c,[]), templates = load(K.t,[]);
-  const sigla = (t.empresaContrato.match(/\bBE\s*-?\s*\d+\b/i)||[''])[0].replace(/[\s-]/g,'').toUpperCase();
+  // A sigla do UAU (BE06, BE09...) nem sempre está no nome da empresa: cada sigla tem também
+  // o nome do empreendimento. Para incluir uma obra nova, acrescente uma linha aqui.
+  const SIGLAS_EMPREENDIMENTO = { BE01:['garden','kaa square'], BE02:['deodoro'], BE03:['bonifacio'], BE06:['sao paulo'], BE09:['dumont'] };
+  const m = t.empresaContrato.match(/\bBE\s*-?\s*(\d+)\b/i);
+  const sigla = m ? 'BE' + m[1].padStart(2,'0') : '';
   if(sigla){
-    const achadas = companies.filter(c=>[c.legalName,c.shortName,c.nickname].some(x=>String(x||'').toUpperCase().replace(/[\s-]/g,'').includes(sigla)));
+    const nomes = c => semAcento([c.legalName,c.shortName,c.nickname].join(' | '));
+    const compacto = x => x.toUpperCase().replace(/[\s-]/g,'');
+    let achadas = companies.filter(c=>compacto(nomes(c)).includes(sigla));
+    if(!achadas.length) achadas = companies.filter(c=>(SIGLAS_EMPREENDIMENTO[sigla]||[]).some(a=>nomes(c).includes(a)));
     if(achadas.length===1){ t.empresaId = achadas[0].id; t.empresaSugerida = achadas[0].legalName; }
+    else t.empresaMotivo = achadas.length ? 'mais de uma empresa combina com ' + sigla + ': ' + achadas.map(c=>c.legalName).join('; ')
+      : 'nenhuma empresa cadastrada no site de Minutas combina com ' + sigla + ' (' + ((SIGLAS_EMPREENDIMENTO[sigla]||[]).join(', ') || 'sigla sem empreendimento conhecido') + ')';
   }
   const tm = semAcento(t.tipoMinuta);
   const base = /loca/.test(tm) ? 'locacao' : /mao de obra/.test(tm) ? 'empreitada mao de obra' : /empreit/.test(tm) ? 'empreitada' : /presta|servic/.test(tm) ? 'prestacao' : '';
