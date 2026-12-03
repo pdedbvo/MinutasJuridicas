@@ -1,6 +1,6 @@
 {
   "hosting": {
     "public": ".",
-    "ignore": ["firebase.json", "**/.*", "README.md"]
+    "ignore": ["firebase.json", "**/.*", "README.md", "robo/**"]
   }
 }

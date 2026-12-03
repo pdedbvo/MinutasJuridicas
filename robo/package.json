@@ -1,0 +1,14 @@
+{
+  "name": "agente-minutador",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agente Minutador: emite as minutas dos tickets do Jurídico todo dia às 13h",
+  "scripts": {
+    "teste": "node minutador.mjs --teste",
+    "rodar": "node minutador.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.48.0"
+  }
+}
