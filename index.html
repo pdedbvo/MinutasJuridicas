@@ -1571,12 +1571,35 @@ async function buscarTicket(code, cnpjManual){
     observacao: achar(/observac/),
   };
   t.numeroContrato = (t.empresaContrato.match(/ct\.?\s*(\d+)/i)||[])[1] || '';
+  // Tipos "Minuta - <modelo>" criados pela sincronização na Central: o ticket já diz o modelo, a
+  // empresa contratante e o valor de cada {{chave}} — nada é adivinhado pelo nome das perguntas.
+  if(tipo.minuta_modelo_id){
+    t.modeloDireto = String(tipo.minuta_modelo_id);
+    t.empresaDireta = String(fd.mj_empresa || '').trim();
+    t.valoresDiretos = {};
+    campos.forEach(f=>{
+      if(!f.minuta_chave) return;
+      let v = fd[f.id]; if(v==null || typeof v==='object') return;
+      v = String(v).trim(); if(!v) return;
+      if(f.minuta_tipo==='currency') v = v.replace(/[^\d,.-]/g,'');
+      t.valoresDiretos[f.minuta_chave] = v;
+    });
+    if(!t.tipoMinuta) t.tipoMinuta = tipo.name || '';
+  }
   sugerirEmpresaModelo(t);
   return t;
 }
 
 function sugerirEmpresaModelo(t){
   const companies = load(K.c,[]), templates = load(K.t,[]);
+  if(t.modeloDireto){
+    const tp = templates.find(x=>x.id===t.modeloDireto);
+    if(tp){ t.modeloId = tp.id; t.modeloSugerido = tp.name; }
+    const co = t.empresaDireta && companies.filter(c=>semAcento(c.legalName).trim()===semAcento(t.empresaDireta).trim());
+    if(co && co.length===1){ t.empresaId = co[0].id; t.empresaSugerida = co[0].legalName; }
+    else if(t.empresaDireta) t.empresaMotivo = 'a empresa "' + t.empresaDireta + '" escolhida no ticket não foi encontrada no site de Minutas';
+    if(t.modeloId && t.empresaId) return;
+  }
   // A sigla do UAU (BE06, BE09...) nem sempre está no nome da empresa: cada sigla tem também
   // o nome do empreendimento. Para incluir uma obra nova, acrescente uma linha aqui.
   const SIGLAS_EMPREENDIMENTO = { BE01:['garden','kaa square'], BE02:['deodoro'], BE03:['bonifacio'], BE06:['sao paulo'], BE09:['dumont'] };
@@ -1593,7 +1616,7 @@ function sugerirEmpresaModelo(t){
   }
   const tm = semAcento(t.tipoMinuta);
   const base = /loca/.test(tm) ? 'locacao' : /mao de obra/.test(tm) ? 'empreitada mao de obra' : /empreit/.test(tm) ? 'empreitada' : /presta|servic/.test(tm) ? 'prestacao' : '';
-  if(base){
+  if(base && !t.modeloId){
     const nome = x => semAcento(x.name);
     const cand = templates.filter(x=>nome(x).includes(base.split(' ')[0]) && (base!=='empreitada' || !/mao de obra/.test(nome(x))) && (base!=='empreitada mao de obra' || /mao de obra/.test(nome(x))) && (/aditivo/.test(nome(x)) === t.aditivo));
     if(cand.length){ t.modeloId = cand[0].id; t.modeloSugerido = cand[0].name; }
@@ -1603,6 +1626,7 @@ function sugerirEmpresaModelo(t){
 // Escolhe, pelo nome da chave {{...}} do modelo, qual dado do ticket/Receita entra nela.
 function ticketValorParaCampo(f){
   const t = wiz.ticket; if(!t) return '';
+  if(t.valoresDiretos && t.valoresDiretos[f.key]) return t.valoresDiretos[f.key];
   const k = semAcento(f.key).replace(/[_.]/g,' ');
   const r = t.receita || {};
   const ender = [r.descricao_tipo_de_logradouro, r.logradouro].filter(Boolean).join(' ') + (r.numero?', '+r.numero:'') + (r.complemento?', '+r.complemento:'');
