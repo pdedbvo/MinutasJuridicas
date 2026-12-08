@@ -70,6 +70,7 @@ try {
   log(`${tickets.length} ticket(s) de minuta em aberto.` + (TESTE ? ' MODO TESTE: nada será alterado.' : ''));
 
   for (const tk of tickets) {
+    let etapa = 'ler o ticket na Central e gerar a minuta';
     try {
       // 4) Preparar e gerar a minuta dentro do site
       const r = await page.evaluate(async (code) => {
@@ -121,6 +122,7 @@ try {
         links = { pdf: 'saida/' + nome + '.pdf', docx: 'saida/' + nome + '.docx' };
       } else {
         // 5) SharePoint pelo serviço de anexos da Central, na pasta do ticket
+        etapa = 'enviar os arquivos ao SharePoint';
         const subir = async (b64, ext, mime) => {
           const res = await fetch(cfg.anexosUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({ secret: cfg.anexosSecret, acao: 'sp_upload', nomeArquivo: `${nome}.${ext}`, mimeType: mime, base64: b64, subpasta: pad4(tk.code) }) });
@@ -128,6 +130,7 @@ try {
         };
         links = { pdf: await subir(r.pdf, 'pdf', 'application/pdf'), docx: await subir(r.docx, 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') };
         // 6) Registro no site de Minutas (só depois de o arquivo estar no SharePoint)
+        etapa = 'registrar o documento no site de Minutas';
         await page.evaluate(async docs => { save(K.d, docs); await nuvem.fila; }, r.docs);
         // 7) Comentário com os links e status "Em andamento" (a Ana revisa e conclui)
         const texto = '🤖 Agente Minutador: minuta pronta para aprovação.\n\n' +
@@ -135,13 +138,14 @@ try {
           `PDF: ${links.pdf}\nDOCX: ${links.docx}\n` +
           (r.faltando.length ? `\n⚠️ Campos que não encontrei no ticket (ficaram com o nome da chave, completar no DOCX):\n${r.faltando.map(f => '• ' + f).join('\n')}\n` : '') +
           '\nAprovando, conclua o ticket e envie para assinatura no Clicksign.';
+        etapa = 'comentar e mudar o status do ticket na Central';
         await page.evaluate(central_comentar, { id: tk.id, texto, status: 'em_andamento', cfg });
       }
       log(`#${tk.code}: minuta emitida (${r.modelo} · ${r.razao})` + (r.faltando.length ? ` — ${r.faltando.length} campo(s) a completar` : ''));
       resumo.emitidas.push({ code: tk.code, modelo: r.modelo, fornecedor: r.razao, links, faltando: r.faltando });
     } catch (e) {
-      log(`#${tk.code}: ERRO — ${e.message}`);
-      resumo.erros.push({ code: tk.code, erro: e.message });
+      log(`#${tk.code}: ERRO ao ${etapa} — ${e.message}`);
+      resumo.erros.push({ code: tk.code, erro: `Ao ${etapa}: ${e.message}` });
     }
   }
 
