@@ -692,6 +692,18 @@ function dadosContratada(template, values){
   if(tk && tk.receita){ razao = razao || tk.receita.razao_social || ''; cnpj = cnpj || tk.cnpj || ''; }
   return { razao, cnpj };
 }
+// Nome padrão do arquivo: Empreendimento-CentroDeCusto_NºContrato-TipoDeContrato-Fornecedor
+// ex.: BE09-OBR09_139-LOCACAO_DE_EQUIPAMENTO-VECTOR. Vazio se o ticket não trouxer nº do contrato e centro de custo.
+function nomePadraoArquivo(company, template, t){
+  if(!t || !t.numeroContrato || !t.centroCusto) return '';
+  const lim = x => semAcentoTxt(x).toUpperCase().replace(/[^A-Z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+  const tipo = lim(String(template && template.name || '').replace(/^\s*(minuta|contrato)\s+(de|do|da)\s+/i,''));
+  const rc = t.receita || {};
+  let forn = String(rc.nome_fantasia || '').trim() || String(rc.razao_social || '').trim();
+  forn = forn.replace(/\b(LTDA|EIRELI|EPP|ME|S\/?A|S\.A\.?|SOCIEDADE ANONIMA)\b\.?/gi,' ');
+  const cc = lim(t.centroCusto), num = lim(t.numeroContrato).replace(/^CT_?/,'');
+  return [lim(company && (company.nickname || company.legalName)), cc + '_' + num, tipo, lim(forn)].filter(Boolean).join('-');
+}
 function semAcentoTxt(x){ return String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
 
 /* ============ diagramação única (PDF e DOCX usam exatamente os mesmos números) ============ */
@@ -1268,7 +1280,7 @@ function pageNovo(){
   }
   else if(wiz.step===7){
     const doc = wiz.savedDocId ? load(K.d,[]).find(x=>x.id===wiz.savedDocId) : null;
-    const defaultBase = doc ? `${doc.templateName} - ${doc.companyName}` : '';
+    const defaultBase = doc ? (doc.nomePadrao || `${doc.templateName} - ${doc.companyName}`) : '';
     if(wiz.fileNameOverride===undefined) wiz.fileNameOverride = defaultBase;
     body=`<div class="card"><h2>Gerar arquivo</h2>
       <p class="muted">${doc?`Documento salvo na pasta de <b>${esc(doc.companyName)}</b>. Agora gere o arquivo para download (você pode gerar nos dois formatos, se precisar).`:'Não foi possível localizar o documento salvo.'}</p>
@@ -1573,7 +1585,8 @@ document.addEventListener('click',async e=>{
       const newDoc={id:uid(),companyId:co.id,companyName:co.legalName,templateId:tp.id,templateName:tp.name,
         fieldValues:{...wiz.values},
         attachments: wiz.attachments.map(a=>({name:a.name,type:a.type})), // metadados leves; o conteúdo vai para o IndexedDB
-        signerIds:signerReps.map(r=>r.id),generatedAt:new Date().toISOString(),fileName:'',ticketCode:wiz.ticket?wiz.ticket.code:null};
+        signerIds:signerReps.map(r=>r.id),generatedAt:new Date().toISOString(),fileName:'',ticketCode:wiz.ticket?wiz.ticket.code:null,
+        nomePadrao: nomePadraoArquivo(co, tp, wiz.ticket)};
       docs.unshift(newDoc);
       save(K.d,docs);
       if(wiz.attachments.length) await idbSaveAttachments(newDoc.id, wiz.attachments);
@@ -1718,6 +1731,9 @@ async function buscarTicket(code, cnpjManual){
     observacao: achar(/observac/),
   };
   t.numeroContrato = (t.empresaContrato.match(/ct\.?\s*(\d+)/i)||[])[1] || '';
+  // Campos fixos do topo de todo tipo "Minuta" na Central: número do contrato e centro de custo
+  t.numeroContrato = String(fd.mj_numero_contrato || achar(/^numero do contrato/, /^n.? do contrato/) || t.numeroContrato || '').trim();
+  t.centroCusto = String(fd.mj_centro_custo || achar(/^centro de custo/) || '').trim();
   // Tipos "Minuta - <modelo>" criados pela sincronização na Central: o ticket já diz o modelo, a
   // empresa contratante e o valor de cada {{chave}} — nada é adivinhado pelo nome das perguntas.
   if(tipo.minuta_modelo_id){

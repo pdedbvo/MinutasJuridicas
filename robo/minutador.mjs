@@ -96,7 +96,7 @@ try {
         const b64 = blob => new Promise(ok => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(',')[1]); fr.readAsDataURL(blob); });
         const pdf = await b64(await generatePdf(co, tp, values, [], signers));
         const docx = await b64(await generateDocx(co, tp, values, [], signers));
-        const base = `${tp.name} - ${t.receita.razao_social} - Ticket ${code}`;
+        const base = nomePadraoArquivo(co, tp, t) || `${tp.name} - ${t.receita.razao_social} - Ticket ${code}`;
         const docs = load(K.d, []);
         docs.unshift({ id: uid(), companyId: co.id, companyName: co.legalName, templateId: tp.id, templateName: tp.name, fieldValues: values,
           attachments: [], signerIds: signers.map(s => s.id), generatedAt: new Date().toISOString(), fileName: base + '.pdf', ticketCode: code, geradoPor: 'Agente Minutador' });
