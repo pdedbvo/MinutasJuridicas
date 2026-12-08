@@ -32,6 +32,11 @@ fs.mkdirSync(path.dirname(logArq), { recursive: true });
 const log = (...a) => { const l = `[${new Date().toLocaleTimeString('pt-BR')}] ${a.join(' ')}`; console.log(l); fs.appendFileSync(logArq, l + '\n'); };
 
 const pad4 = n => String(n).padStart(4, '0');
+// Estado local por ticket: evita subir os arquivos de novo (e duplicar no SharePoint) quando uma etapa
+// posterior falha e o robô tenta outra vez. A entrada do ticket é apagada quando tudo dá certo.
+const estadoArq = path.join(pasta, 'estado.json');
+const lerEstado = () => { try { return JSON.parse(fs.readFileSync(estadoArq, 'utf8')); } catch { return {}; } };
+const gravarEstado = e => fs.writeFileSync(estadoArq, JSON.stringify(e, null, 2));
 const nomeSeguro = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w .-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
 
 const navegador = await chromium.launch();
@@ -73,7 +78,7 @@ try {
     let etapa = 'ler o ticket na Central e gerar a minuta';
     try {
       // 4) Preparar e gerar a minuta dentro do site
-      const r = await page.evaluate(async (code) => {
+      const r = await page.evaluate(async ([code, cfg]) => {
         const t = await buscarTicket(code, '');
         const pend = [];
         if (!t.cnpj) pend.push('CNPJ do fornecedor não informado no ticket.');
@@ -94,22 +99,38 @@ try {
           values[f.key] = v;
         });
         const signers = pickSignersForValue(co, contractValueFromFields(tp, values));
+        // Orçamento aprovado do ticket no fim do documento, como "ANEXO I - PROPOSTA COMERCIAL"
+        const anexos = [], avisos = [];
+        const prop = anexoPropostaDoTicket(t);
+        if (!prop) avisos.push('O ticket não tem o orçamento aprovado anexado: a minuta saiu sem a Proposta Comercial.');
+        else {
+          try {
+            const res = await fetch(cfg.anexosUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ secret: cfg.anexosSecret, acao: 'sp_download', link: prop.url, nomeArquivo: prop.arquivo, subpasta: String(code).padStart(4, '0') }) });
+            const j = await res.json();
+            if (!j.ok) throw new Error(j.erro || 'sem resposta');
+            const tipo = j.mimeType || (/\.pdf$/i.test(prop.arquivo) ? 'application/pdf' : /\.png$/i.test(prop.arquivo) ? 'image/png' : 'image/jpeg');
+            if (!/^(application\/pdf|image\/(png|jpeg))$/.test(tipo)) throw new Error('formato ' + tipo + ' não pode ser anexado (use PDF, PNG ou JPG)');
+            anexos.push({ name: prop.arquivo, type: tipo, data: 'data:' + tipo + ';base64,' + j.base64, titulo: tituloAnexoProposta(tp) });
+          } catch (e) { avisos.push('Não consegui anexar o orçamento "' + prop.arquivo + '" (' + e.message + '): anexe-o manualmente ao fim do documento.'); }
+        }
         const b64 = blob => new Promise(ok => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(',')[1]); fr.readAsDataURL(blob); });
-        const pdf = await b64(await generatePdf(co, tp, values, [], signers));
-        const docx = await b64(await generateDocx(co, tp, values, [], signers));
+        const pdf = await b64(await generatePdf(co, tp, values, anexos, signers));
+        const docx = await b64(await generateDocx(co, tp, values, anexos, signers));
         const base = nomePadraoArquivo(co, tp, t) || `${tp.name} - ${t.receita.razao_social} - Ticket ${code}`;
         const docs = load(K.d, []);
         docs.unshift({ id: uid(), companyId: co.id, companyName: co.legalName, templateId: tp.id, templateName: tp.name, fieldValues: values,
           attachments: [], signerIds: signers.map(s => s.id), generatedAt: new Date().toISOString(), fileName: base + '.pdf', ticketCode: code, geradoPor: 'Agente Minutador' });
-        return { pdf, docx, base, docs, empresa: co.legalName, modelo: tp.name, razao: t.receita.razao_social, faltando, assinantes: signers.map(s => s.name) };
-      }, tk.code);
+        return { pdf, docx, base, docs, avisos, empresa: co.legalName, modelo: tp.name, razao: t.receita.razao_social, faltando, assinantes: signers.map(s => s.name) };
+      }, [tk.code, cfg]);
 
       if (r.pend) {
         const texto = '🤖 Agente Minutador: não consegui emitir a minuta deste ticket.\n\n' + r.pend.map(p => '• ' + p).join('\n') +
           '\n\nCorrija o ticket e volte o status para "Aberta"; eu tento de novo na próxima execução (13h).';
         log(`#${tk.code}: pendência — ${r.pend.join(' | ')}`);
         resumo.pendencias.push({ code: tk.code, pendencias: r.pend });
-        if (!TESTE) await page.evaluate(central_comentar, { id: tk.id, texto, status: 'aguardando', cfg });
+        if (!TESTE) { etapa = 'comentar a pendência no ticket da Central'; await page.evaluate(central_comentar, { id: tk.id, texto, cfg });
+          etapa = 'mudar o status do ticket na Central para Aguardando'; await page.evaluate(central_status, { id: tk.id, status: 'aguardando' }); }
         continue;
       }
 
@@ -121,25 +142,47 @@ try {
         fs.writeFileSync(path.join(out, nome + '.docx'), Buffer.from(r.docx, 'base64'));
         links = { pdf: 'saida/' + nome + '.pdf', docx: 'saida/' + nome + '.docx' };
       } else {
-        // 5) SharePoint pelo serviço de anexos da Central, na pasta do ticket
-        etapa = 'enviar os arquivos ao SharePoint';
-        const subir = async (b64, ext, mime) => {
-          const res = await fetch(cfg.anexosUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify({ secret: cfg.anexosSecret, acao: 'sp_upload', nomeArquivo: `${nome}.${ext}`, mimeType: mime, base64: b64, subpasta: pad4(tk.code) }) });
-          const j = await res.json(); if (!j.ok) throw new Error('SharePoint: ' + j.erro); return j.arquivo.link;
-        };
-        links = { pdf: await subir(r.pdf, 'pdf', 'application/pdf'), docx: await subir(r.docx, 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') };
-        // 6) Registro no site de Minutas (só depois de o arquivo estar no SharePoint)
-        etapa = 'registrar o documento no site de Minutas';
-        await page.evaluate(async docs => { save(K.d, docs); await nuvem.fila; }, r.docs);
-        // 7) Comentário com os links e status "Em andamento" (a Ana revisa e conclui)
-        const texto = '🤖 Agente Minutador: minuta pronta para aprovação.\n\n' +
-          `Modelo: ${r.modelo}\nContratante: ${r.empresa}\nFornecedor: ${r.razao}\nAssinantes: ${r.assinantes.join(', ')}\n\n` +
-          `PDF: ${links.pdf}\nDOCX: ${links.docx}\n` +
-          (r.faltando.length ? `\n⚠️ Campos que não encontrei no ticket (ficaram com o nome da chave, completar no DOCX):\n${r.faltando.map(f => '• ' + f).join('\n')}\n` : '') +
-          '\nAprovando, conclua o ticket e envie para assinatura no Clicksign.';
-        etapa = 'comentar e mudar o status do ticket na Central';
-        await page.evaluate(central_comentar, { id: tk.id, texto, status: 'em_andamento', cfg });
+        const estado = lerEstado();
+        let st = estado[tk.code];
+        if (!st || st.nome !== nome) st = estado[tk.code] = { nome };
+        // 5) Registro no site de Minutas (antes de subir: se falhar, nada vai para o SharePoint)
+        if (!st.registrado) {
+          etapa = 'registrar o documento no site de Minutas';
+          await page.evaluate(async docs => {
+            // o site avisa falha de gravação com alert(): aqui o aviso vira erro, para o robô não seguir como se tivesse gravado
+            let falha = ''; const alertOriginal = window.alert; window.alert = m => { falha = String(m); };
+            try { save(K.d, docs); await nuvem.fila; } finally { window.alert = alertOriginal; }
+            if (falha) throw new Error(falha);
+          }, r.docs);
+          st.registrado = true; gravarEstado(estado);
+        }
+        // 6) SharePoint pelo serviço de anexos da Central, na pasta do ticket (uma vez só por ticket)
+        if (!st.links) {
+          etapa = 'enviar os arquivos ao SharePoint';
+          const subir = async (b64, ext, mime) => {
+            const res = await fetch(cfg.anexosUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ secret: cfg.anexosSecret, acao: 'sp_upload', nomeArquivo: `${nome}.${ext}`, mimeType: mime, base64: b64, subpasta: pad4(tk.code) }) });
+            const j = await res.json(); if (!j.ok) throw new Error('SharePoint: ' + j.erro); return j.arquivo.link;
+          };
+          st.links = { pdf: await subir(r.pdf, 'pdf', 'application/pdf'), docx: await subir(r.docx, 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') };
+          gravarEstado(estado);
+        }
+        links = st.links;
+        // 7) Comentário com os links (uma vez só) e status "Em andamento" (a Ana revisa e conclui)
+        if (!st.comentado) {
+          etapa = 'comentar no ticket da Central';
+          const texto = '🤖 Agente Minutador: minuta pronta para aprovação.\n\n' +
+            `Modelo: ${r.modelo}\nContratante: ${r.empresa}\nFornecedor: ${r.razao}\nAssinantes: ${r.assinantes.join(', ')}\n\n` +
+            `PDF: ${links.pdf}\nDOCX: ${links.docx}\n` +
+            (r.avisos.length ? `\n⚠️ ${r.avisos.join('\n⚠️ ')}\n` : '') +
+            (r.faltando.length ? `\n⚠️ Campos que não encontrei no ticket (ficaram com o nome da chave, completar no DOCX):\n${r.faltando.map(f => '• ' + f).join('\n')}\n` : '') +
+            '\nAprovando, conclua o ticket e envie para assinatura no Clicksign.';
+          await page.evaluate(central_comentar, { id: tk.id, texto, cfg });
+          st.comentado = true; gravarEstado(estado);
+        }
+        etapa = 'mudar o status do ticket na Central para Em andamento';
+        await page.evaluate(central_status, { id: tk.id, status: 'em_andamento' });
+        delete estado[tk.code]; gravarEstado(estado);
       }
       log(`#${tk.code}: minuta emitida (${r.modelo} · ${r.razao})` + (r.faltando.length ? ` — ${r.faltando.length} campo(s) a completar` : ''));
       resumo.emitidas.push({ code: tk.code, modelo: r.modelo, fornecedor: r.razao, links, faltando: r.faltando });
@@ -160,11 +203,15 @@ try {
   await navegador.close();
 }
 
-// Roda dentro da página: comenta no ticket, muda o status e dispara o e-mail de comentário da Central.
-async function central_comentar({ id, texto, status, cfg }) {
+// Roda dentro da página: muda o status do ticket na Central.
+async function central_status({ id, status }) {
+  const { db } = centralApp();
+  await db.collection('requests').doc(id).set({ status, completed_at: null }, { merge: true });
+}
+// Roda dentro da página: comenta no ticket e dispara o e-mail de comentário da Central.
+async function central_comentar({ id, texto, cfg }) {
   const { db } = centralApp();
   await db.collection('request_comments').add({ request_id: id, author_id: cfg.uid, body: texto, created_at: new Date().toISOString() });
-  await db.collection('requests').doc(id).set({ status, completed_at: null }, { merge: true });
   if (cfg.emailUrl && cfg.emailSecret) {
     try {
       await fetch(cfg.emailUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },

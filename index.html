@@ -704,6 +704,17 @@ function nomePadraoArquivo(company, template, t){
   const cc = lim(t.centroCusto), num = lim(t.numeroContrato).replace(/^CT_?/,'');
   return [lim(company && (company.nickname || company.legalName)), cc + '_' + num, tipo, lim(forn)].filter(Boolean).join('-');
 }
+// Orçamento aprovado do ticket = "Anexo I - Proposta Comercial" (ou o número que o modelo citar).
+function anexoPropostaDoTicket(t){
+  if(!t || !t.anexos || !t.anexos.length) return null;
+  const k = a => semAcentoTxt(a.rotulo || a.nome);
+  return t.anexos.find(a=>/orcamento|proposta/.test(k(a))) || null;
+}
+function tituloAnexoProposta(template){
+  const txt = semAcentoTxt((template && template.content) || '');
+  const m = txt.match(/anexo\s+([ivx]+)\s*[-–—:]\s*proposta comercial/);
+  return 'ANEXO ' + (m ? m[1].toUpperCase() : 'I') + ' - PROPOSTA COMERCIAL';
+}
 function semAcentoTxt(x){ return String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
 
 /* ============ diagramação única (PDF e DOCX usam exatamente os mesmos números) ============ */
@@ -880,7 +891,7 @@ async function generatePdf(company,template,values,wizAttachments=[],signerReps)
     doc.setFont(FONT, 'bold');
     doc.setFontSize(14);
     doc.setTextColor(17, 17, 17);
-    doc.text(`ANEXO ${roman(index)}`, ML, y);
+    doc.text(att.titulo || `ANEXO ${roman(index)}`, ML, y);
     y += 10;
 
     if (att.type && att.type.startsWith('image/')) {
@@ -978,7 +989,7 @@ async function generateDocx(company,template,values,wizAttachments=[],signerReps
   for (let index = 0; index < wizAttachments.length; index++) {
     const att = wizAttachments[index];
     children.push(new D.Paragraph({children:[new D.PageBreak()]}));
-    children.push(new D.Paragraph({alignment:L,spacing:{before:240,after:160},children:[new D.TextRun({text:`ANEXO ${roman(index)}`,bold:true,size:28,font:'N27'})]}));
+    children.push(new D.Paragraph({alignment:L,spacing:{before:240,after:160},children:[new D.TextRun({text:att.titulo || `ANEXO ${roman(index)}`,bold:true,size:28,font:'N27'})]}));
     if (att.type && att.type.startsWith('image/')) {
       try {
         const bin=Uint8Array.from(atob(att.data.split(',')[1]),c=>c.charCodeAt(0));
@@ -1699,7 +1710,7 @@ async function buscarTicket(code, cnpjManual){
   campos.forEach(f=>{
     const v = fd[f.id];
     if(v==null || v==='') return;
-    if(f.type==='anexo' || (typeof v==='object' && v.url)){ if(v&&v.url) anexos.push({ nome: f.label+(v.name?': '+v.name:''), url: v.url }); return; }
+    if(f.type==='anexo' || (typeof v==='object' && v.url)){ if(v&&v.url) anexos.push({ nome: f.label+(v.name?': '+v.name:''), url: v.url, rotulo: f.label, arquivo: v.name || '', campoId: f.id }); return; }
     resp.push({ label: f.label, k: semAcento(f.label), tipo: f.type, v: String(v).trim() });
   });
   const achar = (...padroes) => { for(const p of padroes){ const r = resp.find(x=>p.test(x.k)); if(r) return r.v; } return ''; };
