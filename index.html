@@ -1203,9 +1203,30 @@ function pageEmpresaForm(){
   </div>`;
 }
 
+// Exporta todos os modelos (texto e anexos) num arquivo .json, para revisão fora do site.
+function exportarModelos(){
+  const list = load(K.t,[]).map(t=>({ id:t.id, name:t.name, content:t.content||'', attachments:t.attachments||[] }));
+  const blob = new Blob([JSON.stringify(list, null, 2)], { type:'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'modelos-minutas-' + new Date().toISOString().slice(0,10) + '.json'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+}
+// Importa um .json revisado: só atualiza o texto/anexos dos modelos que já existem (mesmo id), depois de confirmar.
+async function importarModelos(input){
+  const f = input.files && input.files[0]; input.value = '';
+  if(!f) return;
+  let novos; try{ novos = JSON.parse(await f.text()); }catch(e){ alert('Arquivo inválido: ' + e.message); return; }
+  if(!Array.isArray(novos)){ alert('Arquivo inválido: esperado uma lista de modelos.'); return; }
+  const list = load(K.t,[]);
+  const muda = novos.filter(n=>{ const t = list.find(x=>x.id===n.id); return t && (t.content!==n.content || JSON.stringify(t.attachments||[])!==JSON.stringify(n.attachments||[])); });
+  if(!muda.length){ alert('Nenhum modelo para atualizar (os textos já são iguais ou os modelos não existem).'); return; }
+  if(!confirm('Atualizar ' + muda.length + ' modelo(s)?\n\n' + muda.map(n=>'• ' + n.name).join('\n'))) return;
+  save(K.t, list.map(t=>{ const n = muda.find(x=>x.id===t.id); return n ? { ...t, content:n.content, attachments:n.attachments||[] } : t; }));
+  alert(muda.length + ' modelo(s) atualizado(s).'); render();
+}
 function pageModelos(){
   const list=load(K.t,[]);
-  return `<div class="between"><h1>Modelos de Contrato</h1><button data-go="modelo-novo">Novo Modelo</button></div>
+  return `<div class="between"><h1>Modelos de Contrato</h1><div class="row"><button class="sec" onclick="exportarModelos()">Exportar modelos</button><button class="sec" onclick="document.getElementById('impModelos').click()">Importar revisão</button><input id="impModelos" type="file" accept=".json,application/json" style="display:none" onchange="importarModelos(this)"><button data-go="modelo-novo">Novo Modelo</button></div></div>
   <div style="margin-top:16px">${list.length?list.map(t=>{
     const fields = extractFields(t);
     return `<div class="card"><div class="between">
