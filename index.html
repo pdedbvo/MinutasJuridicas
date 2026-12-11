@@ -669,13 +669,77 @@ function replacePlaceholders(text,company,template,values,signerReps){
   c = c.replace(/\{\{\s*(assinatura|representante|signat)[^}]*\}\}/gi, '');
   return c;
 }
+/* ============ diagramação no padrão dos contratos da empresa (PDF e DOCX com os mesmos números) ============ */
+// Padrão tirado dos contratos em uso (BE01-OBRBK_496, 459, 346...): DIN Pro 10,5 pt, texto justificado,
+// 6 pt antes de cada parágrafo, título centralizado em negrito 13 pt, rótulos "CONTRATANTE:" em negrito
+// sublinhado, cláusulas numeradas com recuo pendente, quadros com borda, data e assinaturas centralizadas.
+// A entrelinha é "exata" e igual à altura natural da DIN Pro (1,278 × tamanho), a mesma que o Word usa.
+const PT_MM = 25.4/72;
+const MARGEM_MM = 30;                       // 3 cm em todos os lados
+const FONTE_DOCX = 'DINPro-Regular';        // nome da fonte nos contratos da empresa
+const DIN_REGULAR_B64 = '';                 // arquivos da DIN Pro (Regular/Bold) para o PDF; vazio = usa N27 no PDF
+const DIN_BOLD_B64 = '';
+const TAM = { corpo:10.5, titulo:13 };
+const lhPt = size => Math.round(size*1.278*10)/10;      // altura da linha (pt)
+const ANTES = 6;                                        // espaço antes de cada parágrafo (pt)
+const CEL = { padX: 1.905, antes: 2, depois: 2 };       // célula de quadro: margem lateral (mm) e espaços (pt)
+
+// Texto com marcação simples: **negrito** e ++sublinhado++ (pode combinar: **++TEXTO++**)
+function runsDe(text, base={}){
+  const out = []; let b = !!base.b, u = !!base.u;
+  String(text).split(/(\*\*|\+\+)/).forEach(p=>{
+    if(p==='**'){ b=!b; return; } if(p==='++'){ u=!u; return; }
+    if(p) out.push({ t:p, b, u, cor: base.cor });
+  });
+  return out.length ? out : [{ t:'', b, u, cor: base.cor }];
+}
+// Um parágrafo: runs + alinhamento + tamanho + recuo (left/hang em mm) + número na área do recuo
+const par = (runs, o={}) => ({ kind:'par', runs, align: o.align||'justify', size: o.size||TAM.corpo, left: o.left||0, hang: o.hang||0, num: o.num||'', numBold: !!o.numBold, keepNext: !!o.keepNext, antes: o.antes==null ? ANTES : o.antes });
+
 function textToBlocks(raw){
-  return String(raw||'').split('\n').filter(l=>l.trim()!=='').map(l=>
-    l.startsWith('# ')?{kind:'h1',text:l.slice(2)}:l.startsWith('## ')?{kind:'h2',text:l.slice(3)}:{kind:'p',text:l});
+  const linhas = String(raw||'').split('\n').map(l=>l.replace(/\s+$/,'')).filter(l=>l.trim()!=='');
+  const out = [];
+  for(let i=0;i<linhas.length;i++){
+    const l = linhas[i].trim();
+    // Quadro: linhas que começam e terminam com "|" (cada "|" separa uma célula)
+    if(/^\|.*\|$/.test(l)){
+      const rows = [];
+      while(i<linhas.length && /^\|.*\|$/.test(linhas[i].trim())){
+        const cells = linhas[i].trim().slice(1,-1).split('|').map(c=>c.trim());
+        if(!cells.every(c=>/^:?-{3,}:?$/.test(c))) rows.push(cells.map(c=>runsDe(c)));   // ignora linha separadora |---|
+        i++;
+      }
+      i--; out.push({ kind:'table', rows }); continue;
+    }
+    let m;
+    if(l.startsWith('# ')){ out.push(par(runsDe(l.slice(2),{b:true}), { align:'center', size:TAM.titulo })); continue; }
+    if(l.startsWith('>> ')){ out.push(par(runsDe(l.slice(3)), { align:'center' })); continue; }
+    if(l.startsWith('## ')){
+      const t = l.slice(3).trim();
+      if((m = t.match(/^(\d+\.)\s+(.*)$/))) out.push(par(runsDe(m[2],{b:true}), { num:m[1], numBold:true, left:10, hang:10, keepNext:true }));
+      else out.push(par(runsDe(t,{b:true}), { align:'left', keepNext:true }));
+      continue;
+    }
+    if((m = l.match(/^(\d+\.\d+\.\d+\.?)\s+(.*)$/))){ out.push(par(runsDe(m[2]), { num:m[1], left:25, hang:15 })); continue; }
+    if((m = l.match(/^(\d+\.\d+\.?)\s+(.*)$/))){ out.push(par(runsDe(m[2]), { num:m[1], left:10, hang:10 })); continue; }
+    if((m = l.match(/^(\d+\.)\s+(.*)$/))){
+      const titulo = m[2].length <= 60 && !/[.;:]$/.test(m[2]);
+      out.push(par(runsDe(m[2],{b:titulo}), { num:m[1], numBold:titulo, left:10, hang:10, keepNext:titulo })); continue;
+    }
+    if((m = l.match(/^([a-z]\))\s+(.*)$/))){ out.push(par(runsDe(m[2]), { num:m[1], left:6.35, hang:6.35 })); continue; }
+    if(/^[A-ZÀ-Ý0-9][A-ZÀ-Ý0-9 \-\/]{1,38}:$/.test(l)){ out.push(par(runsDe(l,{b:true,u:true}), { align:'left', keepNext:true })); continue; }  // CONTRATADA:
+    if(/^[A-Z]\s*\|\s*.+:$/.test(l)){ out.push(par(runsDe(l,{b:true}), { align:'left', keepNext:true })); continue; }                    // A | ESCOPO:
+    out.push(par(runsDe(l)));
+  }
+  return out;
 }
 
 /* ============ fechamento e assinaturas ============ */
-const CIDADE_EMISSAO = 'Maringá - PR';
+const CIDADE_EMISSAO = 'Maringá-PR';
+function dataEmissaoTexto(){
+  const d = new Date();
+  return `${CIDADE_EMISSAO}, ${d.getDate()} de ${MONTHS_PT[d.getMonth()]} de ${d.getFullYear()}.`;
+}
 // Razão social e CNPJ da contratada: primeiro pelos campos {{chave}} do modelo (ex.: {{contratada_razao_social}},
 // {{cnpj_contratada}}); se o modelo não tiver, usa os dados da Receita do ticket importado da Central.
 function dadosContratada(template, values){
@@ -717,325 +781,304 @@ function tituloAnexoProposta(template){
 }
 function semAcentoTxt(x){ return String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
 
-/* ============ diagramação única (PDF e DOCX usam exatamente os mesmos números) ============ */
-// Tudo em pontos (pt). Entrelinha "exata" no Word e a mesma altura de linha no PDF; mesmas margens,
-// mesmos espaços antes/depois, mesma fonte N27 (embutida também no DOCX). Assim o PDF sai igual ao Word.
-const PT_MM = 25.4/72;
-const LAYOUT = {
-  h1:     { size:14, line:20,   before:8.5, after:11.3, bold:true,  align:'left' },
-  h2:     { size:12, line:17,   before:5.7, after:8.5,  bold:true,  align:'left' },
-  p:      { size:11, line:15.6, before:0,   after:7,    bold:false, align:'justify' },
-  muted:  { size:10, line:14.2, before:0,   after:5.7,  bold:false, align:'justify', color:'646464' },
-  date:   { size:11, line:15.6, before:0,   after:0,    bold:false, align:'left' },
-  sigName:{ size:11, line:15.6, before:0,   after:0,    bold:true,  align:'left' },
-  sigInfo:{ size:10, line:14.2, before:0,   after:0,    bold:false, align:'left' },
-  sigRole:{ size:10, line:14.2, before:0,   after:0,    bold:false, align:'left', color:'646464' },
-  spacer: 14.2,      // linha em branco
-  sigGap: 42,        // espaço livre acima da linha de assinatura
-  sigAfter: 4,       // da linha até a razão social
-  sigWidth: 0.6,     // linha de assinatura = 60% da largura do texto
-};
-// As linhas do bloco de assinatura de uma parte (iguais no PDF e no DOCX)
-function sigLinhas(pt){
-  const l = [ ['sigName', pt.razao], ['sigInfo', 'CNPJ nº ' + pt.cnpj], ['sigRole', pt.role] ];
-  if(pt.obs) l.push(['sigRole', pt.obs]);
-  return l;
-}
 function buildDocumentBlocks(company,template,values,signerReps){
   const reps = signerReps || pickSignersForValue(company, contractValueFromFields(template,values));
   const b=[];
-  // Qualificação da empresa e dos representantes em um único parágrafo corrido (texto jurídico
-  // contínuo, com vírgulas), no formato: "RAZÃO SOCIAL, tipo, inscrita sob o CNPJ..., com sede...,
-  // neste ato representada por NOME, qualificação..., e NOME, qualificação...,
-  // doravante referida como "apelido" ou "Contratante""
-  const intro = [
-    `${company.legalName}${company.companyType?', '+company.companyType:''}`,
+  // Qualificação da contratante, no formato dos contratos: rótulo "CONTRATANTE:" em negrito sublinhado e o
+  // parágrafo corrido com a razão social em negrito.
+  const resto = [
+    company.companyType||'',
     `inscrita sob o CNPJ/ME nº ${fmtDoc(company.cnpj)}`,
     `com sede na ${company.address}, CEP ${company.cep}, ${company.neighborhood}, ${company.city}-${company.state}`,
     `neste ato representada por ${repsText(reps)}`,
     `doravante referida como "${company.nickname||company.shortName||company.legalName}" ou "Contratante"`
-  ].join(', ');
-  b.push({kind:'p',text:intro});
-  b.push({kind:'spacer'});
-  b.push(...textToBlocks(replacePlaceholders(template.content,company,template,values,reps)));
-  // Fechamento automático (nunca um campo manual no modelo): cidade fixa + data de emissão por
-  // extenso, e depois as assinaturas da CONTRATANTE e da CONTRATADA, cada uma com razão social e CNPJ.
-  const hojeIso = (()=>{ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
-  b.push({kind:'spacer'},{kind:'date',text:`${CIDADE_EMISSAO}, ${fmtDate(hojeIso)}.`});
+  ].filter(Boolean).join(', ');
+  // O título do modelo ("# CONTRATO DE ...") vem antes da qualificação, como nos contratos da empresa
+  const corpo = textToBlocks(replacePlaceholders(template.content,company,template,values,reps));
+  const temTitulo = /^\s*# /.test(String(template.content||'').split('\n').find(l=>l.trim()) || '');
+  if(temTitulo) b.push(corpo.shift());
+  b.push(par(runsDe('CONTRATANTE:',{b:true,u:true}), { align:'left', keepNext:true }));
+  b.push(par([{t:company.legalName+',',b:true,u:false},{t:' '+resto+'.',b:false,u:false}]));
+  b.push(...corpo);
+  // Fechamento automático, centralizado como nos contratos: "Maringá-PR, 11 de dezembro de 2026."
+  b.push(par([{t:'',b:false,u:false}]));
+  b.push(par(runsDe(dataEmissaoTexto()), { align:'center', keepNext:true }));
+  // Assinaturas centralizadas: uma linha por representante da contratante e uma da contratada, cada uma com
+  // a âncora do Clicksign em branco (/A1/, /A2/...), a linha, a razão social em negrito e o CNPJ.
   const ctd = dadosContratada(template, values);
-  b.push({kind:'sigBlock', parties:[
-    { role:'CONTRATANTE', razao: company.legalName, cnpj: fmtDoc(company.cnpj),
-      obs: reps.length ? 'Representada por ' + reps.map(r=>r.name).join(reps.length>2?', ':' e ').replace(/, ([^,]*)$/,' e $1') : '' },
-    { role:'CONTRATADA', razao: ctd.razao || '______________________________', cnpj: ctd.cnpj ? fmtDoc(ctd.cnpj) : '____.____.____/______-____', obs:'' },
+  let ancora = 0;
+  const assinatura = (razao, cnpj) => ({ ancora: `/A${++ancora}/`, razao, cnpj });
+  b.push({ kind:'sigBlock', partes:[
+    { rotulo:'Contratante:', linhas: (reps.length ? reps : [null]).map(()=>assinatura(company.legalName, fmtDoc(company.cnpj))) },
+    { rotulo:'Contratada:', linhas: [assinatura(ctd.razao || '______________________________', ctd.cnpj ? fmtDoc(ctd.cnpj) : '____.____.____/______-____')] },
   ]});
   (template.attachments||[]).forEach((a,i)=>{
     b.push({kind:'pageBreak'});
-    b.push({kind:'h1',text:`ANEXO ${roman(i)} — ${replacePlaceholders(a.title,company,template,values,reps)}`});
+    b.push(par(runsDe(`ANEXO ${roman(i)}`,{b:true}), { align:'center', keepNext:true }));
+    b.push(par(runsDe(replacePlaceholders(a.title,company,template,values,reps).toUpperCase(),{b:true}), { align:'center', keepNext:true }));
     b.push(...textToBlocks(replacePlaceholders(a.content,company,template,values,reps)));
   });
   return b;
 }
+// Parágrafos de um bloco de assinaturas (iguais no PDF e no DOCX)
+function sigParagrafos(parte){
+  const ps = [par(runsDe(parte.rotulo), { align:'center', keepNext:true })];
+  parte.linhas.forEach((l,i)=>{
+    const ultimo = i===parte.linhas.length-1;
+    ps.push(par([{t:l.ancora,b:false,u:false,cor:'FFFFFF'}], { align:'center', keepNext:true }));
+    ps.push(par(runsDe('__________________________________________________'), { align:'center', keepNext:true }));
+    ps.push(par(runsDe(l.razao,{b:true}), { align:'center', keepNext:true }));
+    ps.push(par(runsDe('CNPJ nº ' + l.cnpj), { align:'center', keepNext:!ultimo }));
+  });
+  return ps;
+}
+// Título do anexo do assistente ("ANEXO I - PROPOSTA COMERCIAL") em duas linhas centralizadas
+function linhasTituloAnexo(att, index){
+  const t = att.titulo || `ANEXO ${roman(index)}`;
+  return t.split(/\s+[-–—]\s+/).map(x=>x.trim()).filter(Boolean);
+}
 
-/* ============ PDF (papel timbrado de página inteira no fundo + margens internas) ============ */
-// Margens padronizadas e IDÊNTICAS às usadas no DOCX (ver generateDocx): esq 3cm / dir 2cm / topo 4,5cm / base 2,5cm.
-// O topo é maior de propósito: reserva um espaço de cabeçalho para o papel timbrado, que fica sempre em branco (sem texto).
+/* ============ PDF ============ */
 async function generatePdf(company,template,values,wizAttachments=[],signerReps){
   const { jsPDF } = window.jspdf;
-  const PW=210, PH=297, ML=30, MR=20, MB=25, TOP=45, CW=PW-ML-MR; // topo maior: espaço de cabeçalho reservado para o papel timbrado, sempre em branco
+  const PW=210, PH=297, ML=MARGEM_MM, MR=MARGEM_MM, MB=MARGEM_MM, TOP=MARGEM_MM, CW=PW-ML-MR;
   const doc=new jsPDF({unit:'mm',format:'a4'});
-  const n27ok = registerN27Font(doc); // Identidade Visual DBVO: fonte oficial N27 (Regular/Bold), nunca outra fonte
-  const FONT = n27ok ? 'N27' : 'helvetica'; // fallback automático se a fonte não puder ser embutida
+  let FONT = 'helvetica';
+  try{
+    if(DIN_REGULAR_B64 && DIN_BOLD_B64){
+      doc.addFileToVFS('DIN-Regular.ttf', DIN_REGULAR_B64); doc.addFileToVFS('DIN-Bold.ttf', DIN_BOLD_B64);
+      doc.addFont('DIN-Regular.ttf','DIN','normal'); doc.addFont('DIN-Bold.ttf','DIN','bold'); FONT = 'DIN';
+    } else if(registerN27Font(doc)) FONT = 'N27';
+  }catch(e){ console.warn('Fonte não registrada no PDF', e); if(registerN27Font(doc)) FONT='N27'; }
   const lt=company.letterheadImage;
+  const fundo = () => { if(!lt) return; try{ doc.addImage(lt, lt.startsWith('data:image/jpeg')?'JPEG':'PNG', 0, 0, PW, PH); }catch(e){ console.error('Erro no papel timbrado', e); } };
+  let y = TOP; fundo();
+  const newPage = () => { doc.addPage(); fundo(); y = TOP; };
+  const fonte = (r, size) => { doc.setFont(FONT, r.b ? 'bold' : 'normal'); doc.setFontSize(size); };
+  const larg = (t, r, size) => { fonte(r, size); return doc.getTextWidth(t); };
 
-  const drawPageBackground = () => {
-    if(!lt) return;
-    try {
-      doc.addImage(lt, lt.startsWith('data:image/jpeg')?'JPEG':'PNG', 0, 0, PW, PH);
-    } catch(e) { console.error('Erro ao inserir fundo da página', e); }
-  };
-
-  let y = TOP;
-  drawPageBackground();
-
-  const newPage = () => {
-    doc.addPage();
-    drawPageBackground();
-    y = TOP;
-  };
-
-  const ensure = h => { if(y+h > PH-MB) newPage(); };
-
-  // Justificação manual, linha a linha (em vez de depender do align:'justify' nativo do jsPDF
-  // aplicado a um array de linhas). O justify nativo do jsPDF, ao lidar com uma fonte embutida
-  // customizada (N27), podia deixar a primeira linha de um parágrafo com espaçamento/margem
-  // diferente das demais — a métrica da fonte só "estabilizava" a partir da segunda linha
-  // renderizada. Calculando a distribuição dos espaços nós mesmos, toda linha passa pelo mesmo
-  // código e sai com a mesma margem e o mesmo recuo (nenhum recuo, na verdade: todas começam em ML).
-  const drawJustifiedLine = (line, x, yy, width) => {
-    const words = line.split(' ').filter(w=>w.length);
-    if(words.length<=1){ doc.text(line, x, yy); return; }
-    const wordWidths = words.map(w=>doc.getTextWidth(w));
-    const totalWordsWidth = wordWidths.reduce((a,b)=>a+b,0);
-    const gaps = words.length-1;
-    const spaceWidth = Math.max(0,(width-totalWordsWidth)/gaps);
-    let cx = x;
-    words.forEach((w,i)=>{ doc.text(w, cx, yy); cx += wordWidths[i] + (i<gaps?spaceWidth:0); });
-  };
-
-  // y = topo da próxima linha (como no Word). Entrelinha exata: a sobra de altura fica ACIMA do texto,
-  // então a linha de base fica a (altura da linha − descendente da fonte) do topo — igual ao Word.
-  // Espaço vertical = linha em branco de altura exata: se não couber, vai para a página seguinte (igual ao Word).
-  const gap = (hPt) => { const h = hPt*PT_MM; if(y + h > PH-MB) newPage(); y += h; };
-  // Quebra de linha igual à do Word: palavra por palavra, cabe enquanto a largura natural (com um espaço
-  // normal entre as palavras) não passa da largura do texto. Usa a fonte/tamanho já ativos no doc.
-  const quebrarLinhas = (text) => {
-    const larg = t => doc.getTextWidth(t);
-    const out = []; let atual = '';
-    String(text).split(/ +/).forEach(w=>{
-      if(!w) return;
-      const tent = atual ? atual + ' ' + w : w;
-      if(!atual || larg(tent) <= CW + 0.01) atual = tent; else { out.push(atual); atual = w; }
+  // Quebra o parágrafo em linhas como o Word: palavra a palavra, cada palavra com o seu estilo.
+  const quebrar = (runs, size, largura) => {
+    const pal = [];
+    runs.forEach(r=>{
+      String(r.t).split(/( +)/).forEach(p=>{
+        if(!p) return;
+        if(/^ +$/.test(p)){ if(pal.length) pal[pal.length-1].esp = larg(' ', r, size)*p.length; return; }
+        if(pal.length && !pal[pal.length-1].esp && pal[pal.length-1].fim===false){ /* continua palavra colada em outro estilo */ }
+        pal.push({ t:p, r, w: larg(p, r, size), esp:0 });
+      });
     });
-    if(atual || !out.length) out.push(atual);
-    return out;
+    // junta pedaços colados (sem espaço entre eles) numa palavra só, para não quebrar no meio
+    const words = [];
+    pal.forEach(p=>{
+      const ant = words[words.length-1];
+      if(ant && !ant.esp) { ant.partes.push(p); ant.w += p.w; ant.esp = p.esp; }
+      else words.push({ partes:[p], w:p.w, esp:p.esp });
+    });
+    const linhas = []; let atual = [], wAtual = 0;
+    words.forEach(w=>{
+      const espAnt = atual.length ? atual[atual.length-1].esp : 0;
+      if(atual.length && wAtual + espAnt + w.w > largura + 0.01){ linhas.push(atual); atual = [w]; wAtual = w.w; }
+      else { wAtual += (atual.length ? espAnt : 0) + w.w; atual.push(w); }
+    });
+    if(atual.length || !linhas.length) linhas.push(atual);
+    return linhas;
   };
-  const para = (text, st) => {
-    doc.setFont(FONT, st.bold ? 'bold' : 'normal');
-    doc.setFontSize(st.size);
-    const c = st.color ? [parseInt(st.color.slice(0,2),16),parseInt(st.color.slice(2,4),16),parseInt(st.color.slice(4,6),16)] : [17,17,17];
-    doc.setTextColor(c[0], c[1], c[2]);
-    const lh = st.line*PT_MM, base = (st.line - st.size*0.25)*PT_MM;
-    if(st.before) gap(st.before);
-    const lines = quebrarLinhas(text);
-    lines.forEach((line,idx)=>{
-      if(y + lh > PH-MB) newPage();
-      const isLast = idx===lines.length-1;
-      if(st.align==='justify' && !isLast) drawJustifiedLine(line, ML, y+base, CW);
-      else doc.text(line, ML, y+base);
+  const corRgb = c => c ? [parseInt(c.slice(0,2),16),parseInt(c.slice(2,4),16),parseInt(c.slice(4,6),16)] : [17,17,17];
+  const alturaPar = (p, largura) => (p.antes + quebrar(p.runs, p.size, largura).length*lhPt(p.size))*PT_MM;
+  // Desenha um parágrafo a partir de (x0, y); devolve a altura usada. Não quebra página (quem chama cuida).
+  const desenharLinhas = (p, x0, largura, comPagina) => {
+    const lh = lhPt(p.size)*PT_MM, base = (lhPt(p.size) - 0.237*p.size)*PT_MM;
+    const linhas = quebrar(p.runs, p.size, largura);
+    y += p.antes*PT_MM;
+    linhas.forEach((ln, idx)=>{
+      if(comPagina && y + lh > PH-MB) newPage();
+      if(idx===0 && p.num){ fonte({b:p.numBold}, p.size); doc.setTextColor(17,17,17); doc.text(p.num, x0 - p.hang, y+base); }
+      const natural = ln.reduce((s,w,i)=>s + w.w + (i<ln.length-1 ? w.esp : 0), 0);
+      const ultima = idx===linhas.length-1;
+      let x = p.align==='center' ? x0 + (largura-natural)/2 : x0, extra = 0;
+      if(p.align==='justify' && !ultima && ln.length>1) extra = (largura-natural)/(ln.length-1);
+      ln.forEach((w,i)=>{
+        w.partes.forEach(pt=>{
+          fonte(pt.r, p.size); const c = corRgb(pt.r.cor); doc.setTextColor(c[0],c[1],c[2]);
+          doc.text(pt.t, x, y+base);
+          if(pt.r.u){ doc.setDrawColor(c[0],c[1],c[2]); doc.setLineWidth(0.05*p.size*PT_MM); const yu = y+base+0.1*p.size*PT_MM;
+            const prox = (i<ln.length-1 && w.partes[w.partes.length-1]===pt && ln[i+1].partes[0].r.u) ? w.esp+extra : 0;
+            doc.line(x, yu, x+pt.w+prox, yu); }
+          x += pt.w;
+        });
+        if(i<ln.length-1) x += w.esp + extra;
+      });
       y += lh;
     });
-    y += st.after*PT_MM;
   };
-  const alturaLinhas = (itens) => itens.reduce((h,[k,t])=>{ doc.setFont(FONT, LAYOUT[k].bold?'bold':'normal'); doc.setFontSize(LAYOUT[k].size); return h + quebrarLinhas(t).length*LAYOUT[k].line*PT_MM; },0);
+  const paragrafo = (p) => {
+    const x0 = ML + p.left, largura = CW - p.left;
+    if(y + (p.antes + lhPt(p.size))*PT_MM > PH-MB) newPage();
+    desenharLinhas(p, x0, largura, true);
+  };
+  // Quadro com bordas: colunas iguais; linha com menos células estica a última até o fim
+  const quadro = (bl) => {
+    const nCol = Math.max(...bl.rows.map(r=>r.length));
+    const wCol = CW / nCol;
+    doc.setDrawColor(0,0,0); doc.setLineWidth(0.5*PT_MM);
+    bl.rows.forEach(row=>{
+      const cels = row.map((runs,ci)=>({ runs, x: ML + ci*wCol, w: ci===row.length-1 ? CW - ci*wCol : wCol }));
+      const ps = cels.map(c=>({ ...par(c.runs, { align:'left', antes: CEL.antes }), larg: c.w - 2*CEL.padX }));
+      const h = Math.max(...ps.map(p=>alturaPar(p, p.larg))) + CEL.depois*PT_MM;
+      if(y + h > PH-MB) newPage();
+      const y0 = y;
+      cels.forEach((c,ci)=>{ y = y0; desenharLinhas(ps[ci], c.x + CEL.padX, ps[ci].larg, false); doc.setDrawColor(0,0,0); doc.setLineWidth(0.5*PT_MM); doc.rect(c.x, y0, c.w, h); });
+      y = y0 + h;
+    });
+  };
+  const altura = (ps) => ps.reduce((s,p)=>s + alturaPar(p, CW - p.left), 0);
 
   const blocos = buildDocumentBlocks(company,template,values,signerReps);
   blocos.forEach((bl,i)=>{
-    switch(bl.kind){
-      case 'h1': case 'h2': case 'p': case 'muted': para(bl.text, LAYOUT[bl.kind]); break;
-      case 'date': {
-        // a data fica na mesma página da primeira assinatura (no Word: "manter com o próximo")
-        const prox = blocos[i+1] && blocos[i+1].kind==='sigBlock' ? (LAYOUT.sigGap+LAYOUT.sigAfter)*PT_MM + alturaLinhas(sigLinhas(blocos[i+1].parties[0])) : 0;
-        if(y + LAYOUT.date.line*PT_MM + prox > PH-MB) newPage();
-        para(bl.text, LAYOUT.date); break;
+    if(bl.kind==='par'){
+      // "manter com o próximo": título/rótulo não fica sozinho no pé da página
+      if(bl.keepNext && blocos[i+1] && blocos[i+1].kind==='par'){
+        const p2 = blocos[i+1];
+        if(y + alturaPar(bl, CW-bl.left) + (p2.antes + lhPt(p2.size))*PT_MM > PH-MB) newPage();
       }
-      case 'spacer': gap(LAYOUT.spacer); break;
-      case 'pageBreak': newPage(); break;
-      case 'sigBlock':
-        bl.parties.forEach(pt=>{
-          const linhas = sigLinhas(pt);
-          if(y + (LAYOUT.sigGap+LAYOUT.sigAfter)*PT_MM + alturaLinhas(linhas) > PH-MB) newPage();
-          gap(LAYOUT.sigGap);
-          doc.setDrawColor(17,17,17); doc.setLineWidth(0.75*PT_MM);
-          doc.line(ML, y, ML + CW*LAYOUT.sigWidth, y);
-          y += LAYOUT.sigAfter*PT_MM;
-          linhas.forEach(([k,t])=>para(t, LAYOUT[k]));
-        });
-        break;
+      if(bl.keepNext && blocos[i+1] && blocos[i+1].kind==='sigBlock'){
+        if(y + alturaPar(bl, CW) + altura(sigParagrafos(blocos[i+1].partes[0]).slice(0,5)) > PH-MB) newPage();
+      }
+      paragrafo(bl);
+    }
+    else if(bl.kind==='table') quadro(bl);
+    else if(bl.kind==='pageBreak') newPage();
+    else if(bl.kind==='sigBlock'){
+      bl.partes.forEach(parte=>{
+        const ps = sigParagrafos(parte);
+        // cada assinatura (âncora, linha, razão social, CNPJ) fica inteira na mesma página, com o rótulo junto da primeira
+        let k = 0;
+        const grupos = [[ps[0], ...ps.slice(1,5)]]; for(k=5;k<ps.length;k+=4) grupos.push(ps.slice(k,k+4));
+        grupos.forEach(g=>{ if(y + altura(g) > PH-MB) newPage(); g.forEach(paragrafo); });
+      });
     }
   });
 
-  // Anexos adicionais do wizard (cada um ocupando sua(s) própria(s) página(s), com título Anexo I, II...)
+  // Anexos do assistente (orçamento etc.): título centralizado em negrito, uma ou mais páginas
   for (let index = 0; index < wizAttachments.length; index++) {
     const att = wizAttachments[index];
     newPage();
-    doc.setFont(FONT, 'bold');
-    doc.setFontSize(14);
-    doc.setTextColor(17, 17, 17);
-    doc.text(att.titulo || `ANEXO ${roman(index)}`, ML, y);
-    y += 10;
-
+    linhasTituloAnexo(att, index).forEach(t=>paragrafo(par(runsDe(t,{b:true}), { align:'center' })));
+    y += 4;
     if (att.type && att.type.startsWith('image/')) {
       try {
-        const imgWidth = CW;
-        const imgHeight = 180;
-        doc.addImage(att.data, att.type === 'image/jpeg' ? 'JPEG' : 'PNG', ML, y, imgWidth, imgHeight);
+        const props = doc.getImageProperties(att.data);
+        const fit = fitContain(props.width, props.height, CW, PH-MB-y);
+        doc.addImage(att.data, att.type === 'image/jpeg' ? 'JPEG' : 'PNG', ML + fit.x, y, fit.w, fit.h);
       } catch(e) { console.error('Erro ao renderizar imagem no PDF', e); }
     } else if (att.type === 'application/pdf') {
       try {
         const pages = await pdfPagesToImages(att.data);
         for (let p = 0; p < pages.length; p++) {
-          if (p > 0) newPage(); // cada página do PDF anexado vira uma página do documento final
-          const boxY = p === 0 ? y : TOP;
-          const boxH = PH - MB - boxY;
+          if (p > 0) newPage();
+          const boxY = p === 0 ? y : TOP, boxH = PH - MB - boxY;
           const fit = fitContain(pages[p].width, pages[p].height, CW, boxH);
           doc.addImage(pages[p].dataUrl, 'JPEG', ML + fit.x, boxY + fit.y, fit.w, fit.h);
         }
       } catch(e) {
         console.error('Erro ao renderizar PDF anexado', e);
-        doc.setFont(FONT, 'normal');
-        doc.setFontSize(11);
-        doc.text(`[Não foi possível renderizar o PDF anexado: ${att.name}]`, ML, y);
+        paragrafo(par(runsDe(`[Não foi possível renderizar o PDF anexado: ${att.name}]`)));
       }
     }
   }
-
   return doc.output('blob');
 }
 
-/* ============ DOCX (papel timbrado como cabeçalho de página inteira, repetido em todas as páginas) ============ */
-// Margens padronizadas e IDÊNTICAS às usadas no PDF (ver generatePdf): esq 3cm / dir 2cm / topo 4,5cm / base 2,5cm.
-// O topo é maior de propósito: reserva um espaço de cabeçalho para o papel timbrado, que fica sempre em branco (sem texto).
+/* ============ DOCX ============ */
 async function generateDocx(company,template,values,wizAttachments=[],signerReps){
   const D=window.docx;
-  const J=D.AlignmentType.JUSTIFIED;
-  const L=D.AlignmentType.LEFT;
+  const AL = { justify: D.AlignmentType.JUSTIFIED, center: D.AlignmentType.CENTER, left: D.AlignmentType.LEFT };
+  const tw = pt => Math.round(pt*20), mmTw = mm => Math.round(mm/25.4*1440);
+  const CW_TW = 11906 - 2*mmTw(MARGEM_MM);
   const children=[];
-
-  // Papel timbrado: imagem de página inteira (A4 @ 96dpi ≈ 794x1123px), posicionada atrás do texto e
-  // relativa à PÁGINA (não à área útil), para repetir em TODAS as páginas via cabeçalho — igual ao PDF.
   let headers;
   if(company.letterheadImage){
     try{
       const bin=Uint8Array.from(atob(company.letterheadImage.split(',')[1]),c=>c.charCodeAt(0));
-      const isJpeg = company.letterheadImage.startsWith('data:image/jpeg');
-      const image = new D.ImageRun({
-        data:bin,
-        transformation:{width:794,height:1123},
-        floating:{
-          horizontalPosition:{relative:D.HorizontalPositionRelativeFrom.PAGE, offset:0},
-          verticalPosition:{relative:D.VerticalPositionRelativeFrom.PAGE, offset:0},
-          behindDocument:true,
-          wrap:{type:D.TextWrappingType.NONE}
-        }
-      });
+      const image = new D.ImageRun({ data:bin, transformation:{width:794,height:1123},
+        floating:{ horizontalPosition:{relative:D.HorizontalPositionRelativeFrom.PAGE, offset:0}, verticalPosition:{relative:D.VerticalPositionRelativeFrom.PAGE, offset:0}, behindDocument:true, wrap:{type:D.TextWrappingType.NONE} } });
       headers={ default: new D.Header({children:[new D.Paragraph({children:[image]})]}) };
     }catch(e){console.error('fundo docx',e);}
   }
-
-  const tw = pt => Math.round(pt*20); // pontos → twips (1/20 pt)
-  const CW_TW = 11906 - 1701 - 1134;   // largura útil da A4 em twips (igual ao CW do PDF)
-  const par = (text, st, extra={}) => new D.Paragraph({
-    alignment: st.align==='justify' ? J : L,
-    widowControl: false, // o PDF não faz controle de viúvas/órfãs: o Word também não, para quebrar as páginas igual
-    spacing: { before: tw(st.before), after: tw(st.after), line: tw(st.line), lineRule: D.LineRuleType.EXACT },
+  const run = (r, size) => new D.TextRun({ text:r.t, bold:!!r.b, underline: r.u ? {} : undefined, size: Math.round(size*2), font: FONTE_DOCX, ...(r.cor?{color:r.cor}:{}) });
+  const paragrafo = (p, extra={}) => new D.Paragraph({
+    alignment: AL[p.align], widowControl:false, keepNext: p.keepNext || undefined,
+    spacing: { before: tw(p.antes), after: 0, line: tw(lhPt(p.size)), lineRule: D.LineRuleType.EXACT },
+    indent: p.left ? { left: mmTw(p.left), hanging: p.hang ? mmTw(p.hang) : undefined } : undefined,
     ...extra,
-    children: [new D.TextRun({ text, bold: !!st.bold, size: st.size*2, font: 'N27', ...(st.color?{color:st.color}:{}) })]
+    children: [ ...(p.num ? [ run({t:p.num, b:p.numBold}, p.size), new D.TextRun({ text:'\t', font: FONTE_DOCX, size: Math.round(p.size*2) }) ] : []),
+                ...p.runs.map(r=>run(r, p.size)) ],
   });
-  const vazio = (hPt, extra={}) => new D.Paragraph({ widowControl:false, ...extra, spacing:{ before:0, after:0, line: tw(hPt), lineRule: D.LineRuleType.EXACT }, children:[new D.TextRun({ text:'', font:'N27', size:2 })] });
+  const borda = { style: D.BorderStyle.SINGLE, size: 4, color: '000000' };
+  const quadro = (bl) => {
+    const nCol = Math.max(...bl.rows.map(r=>r.length));
+    const wCol = Math.floor(CW_TW / nCol);
+    return new D.Table({
+      width: { size: CW_TW, type: D.WidthType.DXA }, layout: D.TableLayoutType.FIXED,
+      columnWidths: Array.from({length:nCol}, (_,i)=> i<nCol-1 ? wCol : CW_TW - wCol*(nCol-1)),
+      borders: { top:borda, bottom:borda, left:borda, right:borda, insideHorizontal:borda, insideVertical:borda },
+      rows: bl.rows.map(row=>new D.TableRow({ cantSplit:true, children: row.map((runs,ci)=>{
+        const span = ci===row.length-1 ? nCol - ci : 1;
+        const w = ci===row.length-1 ? CW_TW - wCol*ci : wCol;
+        return new D.TableCell({ columnSpan: span > 1 ? span : undefined, width:{ size:w, type:D.WidthType.DXA },
+          margins: { left: mmTw(CEL.padX), right: mmTw(CEL.padX), top: 0, bottom: tw(CEL.depois) },
+          children: [ paragrafo(par(runs, { align:'left', antes: CEL.antes })) ] });
+      }) })),
+    });
+  };
   const blocos = buildDocumentBlocks(company,template,values,signerReps);
-  blocos.forEach((b,i)=>{
-    if(['h1','h2','p','muted'].includes(b.kind)){
-      const st = LAYOUT[b.kind];
-      if(st.before) children.push(vazio(st.before, { keepNext:true }));
-      children.push(par(b.text, { ...st, before:0 }));
-    }
-    else if(b.kind==='date') children.push(par(b.text, LAYOUT.date, { keepNext: true }));
-    else if(b.kind==='spacer') children.push(vazio(LAYOUT.spacer));
+  blocos.forEach(b=>{
+    if(b.kind==='par') children.push(paragrafo(b));
+    else if(b.kind==='table'){ children.push(quadro(b)); }
     else if(b.kind==='pageBreak') children.push(new D.Paragraph({children:[new D.PageBreak()]}));
-    else if(b.kind==='sigBlock'){
-      b.parties.forEach(pt=>{
-        // linha de assinatura = parágrafo vazio com borda inferior, da mesma altura do espaço do PDF
-        children.push(new D.Paragraph({ widowControl:false, keepNext:true, keepLines:true,
-          indent: { right: Math.round(CW_TW*(1-LAYOUT.sigWidth)) },
-          spacing: { before:0, after: tw(LAYOUT.sigAfter), line: tw(LAYOUT.sigGap), lineRule: D.LineRuleType.EXACT },
-          border: { bottom: { color:'111111', space:0, style: D.BorderStyle.SINGLE, size:6 } },
-          children:[new D.TextRun({ text:'', font:'N27', size:2 })] }));
-        const linhas = sigLinhas(pt);
-        linhas.forEach(([k,t],j)=>children.push(par(t, LAYOUT[k], j<linhas.length-1 ? { keepNext:true } : {})));
-      });
-    }
+    else if(b.kind==='sigBlock') b.partes.forEach(parte=>sigParagrafos(parte).forEach(p=>children.push(paragrafo(p))));
   });
-
   for (let index = 0; index < wizAttachments.length; index++) {
     const att = wizAttachments[index];
     children.push(new D.Paragraph({children:[new D.PageBreak()]}));
-    children.push(new D.Paragraph({alignment:L,spacing:{before:240,after:160},children:[new D.TextRun({text:att.titulo || `ANEXO ${roman(index)}`,bold:true,size:28,font:'N27'})]}));
+    linhasTituloAnexo(att, index).forEach(t=>children.push(paragrafo(par(runsDe(t,{b:true}), { align:'center' }))));
+    const pxCW = Math.round((210-2*MARGEM_MM)/25.4*96), pxCH = Math.round((297-2*MARGEM_MM-12)/25.4*96);
     if (att.type && att.type.startsWith('image/')) {
       try {
         const bin=Uint8Array.from(atob(att.data.split(',')[1]),c=>c.charCodeAt(0));
-        children.push(new D.Paragraph({alignment:L,children:[new D.ImageRun({data:bin,transformation:{width:450,height:600}})]}));
+        const dims = await new Promise(ok=>{ const im=new Image(); im.onload=()=>ok({w:im.naturalWidth,h:im.naturalHeight}); im.onerror=()=>ok({w:450,h:600}); im.src=att.data; });
+        const fit = fitContain(dims.w, dims.h, pxCW, pxCH);
+        children.push(new D.Paragraph({alignment:AL.center,children:[new D.ImageRun({data:bin,transformation:{width:Math.round(fit.w),height:Math.round(fit.h)}})]}));
       } catch(e){ console.error('Erro ao inserir imagem no docx', e); }
     } else if (att.type === 'application/pdf') {
       try {
         const pages = await pdfPagesToImages(att.data);
         for (let p = 0; p < pages.length; p++) {
           if (p > 0) children.push(new D.Paragraph({children:[new D.PageBreak()]}));
-          const bin = dataUrlToUint8Array(pages[p].dataUrl);
-          const fit = fitContain(pages[p].width, pages[p].height, 550, 780);
-          children.push(new D.Paragraph({alignment:L,children:[new D.ImageRun({data:bin,transformation:{width:fit.w,height:fit.h}})]}));
+          const fit = fitContain(pages[p].width, pages[p].height, pxCW, p===0 ? pxCH : pxCH+40);
+          children.push(new D.Paragraph({alignment:AL.center,children:[new D.ImageRun({data:dataUrlToUint8Array(pages[p].dataUrl),transformation:{width:Math.round(fit.w),height:Math.round(fit.h)}})]}));
         }
       } catch(e) {
         console.error('Erro ao inserir PDF anexado no docx', e);
-        children.push(new D.Paragraph({alignment:L,children:[new D.TextRun({text:`[Não foi possível renderizar o PDF anexado: ${att.name}]`,size:22,font:'N27'})]}));
+        children.push(paragrafo(par(runsDe(`[Não foi possível renderizar o PDF anexado: ${att.name}]`))));
       }
     } else {
-      children.push(new D.Paragraph({alignment:L,children:[new D.TextRun({text:`[Arquivo Anexado: ${att.name}]`,size:22,font:'N27'})]}));
+      children.push(paragrafo(par(runsDe(`[Arquivo anexado: ${att.name}]`))));
     }
   }
-
-  // Fonte N27 embutida no .docx (Regular e Bold, ver n27Embutir): o Word mostra a N27 mesmo em
-  // computador que não tem a fonte instalada, e o texto quebra nas mesmas linhas do PDF.
-  const buildDoc = hdrs => new D.Document({styles:{ default:{ document:{ run:{ font:'N27', size:22 } } } }, sections:[{
-    properties:{page:{margin:{top:2552,bottom:1417,left:1701,right:1134}}}, // topo 4,5cm (espaço de cabeçalho p/ papel timbrado, sempre em branco) / base 2,5cm / esq 3cm / dir 2cm — idêntico ao PDF
-    headers:hdrs,
-    children
-  }]});
-  // Se o papel timbrado (cabeçalho com imagem flutuante) causar erro na montagem final do .docx,
-  // a geração NÃO deve travar: tenta de novo sem o papel timbrado em vez de lançar erro.
+  const m = mmTw(MARGEM_MM);
+  const buildDoc = hdrs => new D.Document({ styles:{ default:{ document:{ run:{ font:FONTE_DOCX, size:Math.round(TAM.corpo*2) } } } }, sections:[{
+    properties:{ page:{ margin:{ top:m, bottom:m, left:m, right:m } } }, headers:hdrs, children }]});
   let blob;
-  try{
-    blob = await D.Packer.toBlob(buildDoc(headers));
-  }catch(e){
-    if(!headers) throw e;
-    console.warn('Falha ao aplicar o papel timbrado no DOCX, gerando sem ele.', e);
-    blob = await D.Packer.toBlob(buildDoc(undefined));
-  }
-  try{ blob = await n27Embutir(blob); }catch(e){ console.warn('N27 não embutida no DOCX', e); }
+  try{ blob = await D.Packer.toBlob(buildDoc(headers)); }
+  catch(e){ if(!headers) throw e; console.warn('Falha ao aplicar o papel timbrado no DOCX, gerando sem ele.', e); blob = await D.Packer.toBlob(buildDoc(undefined)); }
+  try{ if(DIN_REGULAR_B64 && DIN_BOLD_B64) blob = await embutirFonte(blob, FONTE_DOCX, DIN_REGULAR_B64, DIN_BOLD_B64); }catch(e){ console.warn('DIN Pro não embutida no DOCX', e); }
   return blob;
 }
 // Embute a N27 (Regular e Bold) no .docx: o arquivo é reaberto e cada variação entra "ofuscada" como
 // o formato exige (XOR dos 32 primeiros bytes com a chave GUID), ligada à família N27 da tabela de fontes.
-async function n27Embutir(blob){
+async function embutirFonte(blob, NOME, REG_B64, BOLD_B64){
   if(!window.JSZip) return blob;
   const zip = await JSZip.loadAsync(blob);
   const ftArq = zip.file('word/fontTable.xml');
@@ -1056,12 +1099,12 @@ async function n27Embutir(blob){
     rx = rx.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/${arquivo}"/></Relationships>`);
     return `<w:${tag} r:id="${rid}" w:fontKey="{${guid}}"/>`;
   };
-  const tags = embed(N27_REGULAR_B64, 'N27-Regular.odttf', 'rIdN27R', 'embedRegular') + embed(N27_BOLD_B64, 'N27-Bold.odttf', 'rIdN27B', 'embedBold');
+  const tags = embed(REG_B64, 'Fonte-Regular.odttf', 'rIdFonteR', 'embedRegular') + embed(BOLD_B64, 'Fonte-Bold.odttf', 'rIdFonteB', 'embedBold');
   if(!/xmlns:r=/.test(xml)) xml = xml.replace(/<w:fonts\b/, '<w:fonts xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"');
-  const existente = /<w:font w:name="N27"\s*>([\s\S]*?)<\/w:font>/;
-  if(existente.test(xml)) xml = xml.replace(existente, (m, dentro) => `<w:font w:name="N27">${dentro}${tags}</w:font>`);
-  else if(/<w:fonts[^>]*\/>/.test(xml)) xml = xml.replace(/<w:fonts([^>]*)\/>/, `<w:fonts$1><w:font w:name="N27"><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/>${tags}</w:font></w:fonts>`);
-  else xml = xml.replace('</w:fonts>', `<w:font w:name="N27"><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/>${tags}</w:font></w:fonts>`);
+  const nomeEsc = NOME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); const existente = new RegExp('<w:font w:name="' + nomeEsc + '"\\s*>([\\s\\S]*?)<\\/w:font>');
+  if(existente.test(xml)) xml = xml.replace(existente, (m, dentro) => `<w:font w:name="${NOME}">${dentro}${tags}</w:font>`);
+  else if(/<w:fonts[^>]*\/>/.test(xml)) xml = xml.replace(/<w:fonts([^>]*)\/>/, `<w:fonts$1><w:font w:name="${NOME}"><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/>${tags}</w:font></w:fonts>`);
+  else xml = xml.replace('</w:fonts>', `<w:font w:name="${NOME}"><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/>${tags}</w:font></w:fonts>`);
   zip.file('word/fontTable.xml', xml); zip.file('word/_rels/fontTable.xml.rels', rx);
   const ct = zip.file('[Content_Types].xml');
   if(ct){ let c = await ct.async('string'); if(!/Extension="odttf"/.test(c)){ c = c.replace(/(<Types[^>]*>)/, '$1<Default Extension="odttf" ContentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"/>'); zip.file('[Content_Types].xml', c); } }
@@ -1179,7 +1222,7 @@ function pageModeloForm(){
   <div class="card">
     <label>Nome do modelo</label><input id="t_name" value="${esc(v.name)}">
     <label>Tipo</label><select id="t_type">${['empreitada','prestacao-servicos','fornecimento','aditivo-empreitada','aditivo-prestacao','aditivo-fornecimento'].map(o=>`<option ${v.type===o?'selected':''}>${o}</option>`).join('')}</select>
-    <label>Conteúdo <span class="muted">(use <code>#</code> título, <code>##</code> subtítulo, <code>{{chave}}</code> para um campo de texto — o tipo é detectado pelo nome: chaves com "valor" viram campo de moeda, com "data" viram campo de data, e uma chave com "cidade" e "data" juntos (ex.: <code>{{Cidade, Data por extenso}}</code>) vira um campo automático que junta a cidade da empresa com a data escolhida por extenso —, e <code>{{chave|Opção 1;Opção 2*;Opção 3}}</code> para seleção com opções (separe as opções com <code>;</code> — <code>|</code> também funciona —, e marque uma com <code>*</code> para vir pré-selecionada; no documento final todas as opções aparecem como "( ) Opção", com "(X) Opção" na escolhida). As datas são sempre escritas por extenso automaticamente. Não crie campos manuais de assinatura (<code>{{assinatura...}}</code>/<code>{{representante...}}</code>): a assinatura dos representantes é sempre gerada automaticamente pelo sistema, com base nos dados da empresa e na regra de assinantes por valor.)</span></label>
+    <label>Conteúdo <span class="muted">(use <code>#</code> título centralizado, <code>## 1. Objeto</code> cláusula, <code>1.1.</code> / <code>1.1.1.</code> / <code>a)</code> no início da linha para o recuo de subcláusula, <code>CONTRATADA:</code> sozinho na linha para rótulo sublinhado, <code>**texto**</code> negrito, <code>++texto++</code> sublinhado, <code>&gt;&gt; texto</code> centralizado, linhas <code>| célula | célula |</code> para quadro com bordas, <code>{{chave}}</code> para um campo de texto — o tipo é detectado pelo nome: chaves com "valor" viram campo de moeda, com "data" viram campo de data, e uma chave com "cidade" e "data" juntos (ex.: <code>{{Cidade, Data por extenso}}</code>) vira um campo automático que junta a cidade da empresa com a data escolhida por extenso —, e <code>{{chave|Opção 1;Opção 2*;Opção 3}}</code> para seleção com opções (separe as opções com <code>;</code> — <code>|</code> também funciona —, e marque uma com <code>*</code> para vir pré-selecionada; no documento final todas as opções aparecem como "( ) Opção", com "(X) Opção" na escolhida). As datas são sempre escritas por extenso automaticamente. Não crie campos manuais de assinatura (<code>{{assinatura...}}</code>/<code>{{representante...}}</code>): a assinatura dos representantes é sempre gerada automaticamente pelo sistema, com base nos dados da empresa e na regra de assinantes por valor.)</span></label>
     <textarea id="t_content" style="min-height:280px">${esc(v.content)}</textarea>
   </div>
   <div class="card"><div class="between"><h2>Anexos do contrato</h2><button class="sec" id="addAtt">+ Anexo</button></div>
