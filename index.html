@@ -693,6 +693,21 @@ function runsDe(text, base={}){
   });
   return out.length ? out : [{ t:'', b, u, cor: base.cor }];
 }
+// Larguras das colunas de um quadro (frações da largura útil): proporcionais ao texto de cada coluna,
+// medidas nas linhas que têm todas as colunas; nenhuma coluna fica com menos de 12%.
+function largurasColunas(rows){
+  const n = Math.max(...rows.map(r=>r.length));
+  if(n===1) return [1];
+  const cheias = rows.filter(r=>r.length===n);
+  const peso = Array.from({length:n}, (_,i)=>{
+    const tams = cheias.map(r=>r[i].map(x=>x.t).join('').length);
+    return Math.max(4, tams.length ? Math.max(...tams) : 10);
+  });
+  let f = peso.map(p=>p/peso.reduce((a,b)=>a+b,0));
+  f = f.map(x=>Math.max(0.12, Math.min(0.7, x)));
+  const soma = f.reduce((a,b)=>a+b,0);
+  return f.map(x=>x/soma);
+}
 // Um parágrafo: runs + alinhamento + tamanho + recuo (left/hang em mm) + número na área do recuo
 const par = (runs, o={}) => ({ kind:'par', runs, align: o.align||'justify', size: o.size||TAM.corpo, left: o.left||0, hang: o.hang||0, num: o.num||'', numBold: !!o.numBold, keepNext: !!o.keepNext, antes: o.antes==null ? ANTES : o.antes });
 
@@ -712,6 +727,8 @@ function textToBlocks(raw){
       i--; out.push({ kind:'table', rows }); continue;
     }
     let m;
+    if(/^\[quebra de p[aá]gina\]$/i.test(l)){ out.push({kind:'pageBreak'}); continue; }
+    if((m = l.match(/^(\d+(?:\.\d+){3,}\.?)\s+(.*)$/))){ out.push(par(runsDe(m[2]), { num:m[1], left:30, hang:20 })); continue; }
     if(l.startsWith('# ')){ out.push(par(runsDe(l.slice(2),{b:true}), { align:'center', size:TAM.titulo })); continue; }
     if(l.startsWith('>> ')){ out.push(par(runsDe(l.slice(3)), { align:'center' })); continue; }
     if(l.startsWith('## ')){
@@ -728,7 +745,7 @@ function textToBlocks(raw){
     }
     if((m = l.match(/^([a-z]\))\s+(.*)$/))){ out.push(par(runsDe(m[2]), { num:m[1], left:6.35, hang:6.35 })); continue; }
     if(/^[A-ZÀ-Ý0-9][A-ZÀ-Ý0-9 \-\/]{1,38}:$/.test(l)){ out.push(par(runsDe(l,{b:true,u:true}), { align:'left', keepNext:true })); continue; }  // CONTRATADA:
-    if(/^[A-Z]\s*\|\s*.+:$/.test(l)){ out.push(par(runsDe(l,{b:true}), { align:'left', keepNext:true })); continue; }                    // A | ESCOPO:
+    if(/^[A-Z]\s*\|\s*[^|]{2,80}$/.test(l)){ out.push(par(runsDe(l,{b:true}), { align:'left', keepNext:true })); continue; }                    // A | ESCOPO:
     out.push(par(runsDe(l)));
   }
   return out;
@@ -919,11 +936,10 @@ async function generatePdf(company,template,values,wizAttachments=[],signerReps)
   };
   // Quadro com bordas: colunas iguais; linha com menos células estica a última até o fim
   const quadro = (bl) => {
-    const nCol = Math.max(...bl.rows.map(r=>r.length));
-    const wCol = CW / nCol;
+    const fr = largurasColunas(bl.rows), xs = [0]; fr.forEach(f=>xs.push(xs[xs.length-1]+f*CW));
     doc.setDrawColor(0,0,0); doc.setLineWidth(0.5*PT_MM);
     bl.rows.forEach(row=>{
-      const cels = row.map((runs,ci)=>({ runs, x: ML + ci*wCol, w: ci===row.length-1 ? CW - ci*wCol : wCol }));
+      const cels = row.map((runs,ci)=>({ runs, x: ML + xs[ci], w: ci===row.length-1 ? CW - xs[ci] : xs[ci+1]-xs[ci] }));
       const ps = cels.map(c=>({ ...par(c.runs, { align:'left', antes: CEL.antes }), larg: c.w - 2*CEL.padX }));
       const h = Math.max(...ps.map(p=>alturaPar(p, p.larg))) + CEL.depois*PT_MM;
       if(y + h > PH-MB) newPage();
@@ -1018,14 +1034,14 @@ async function generateDocx(company,template,values,wizAttachments=[],signerReps
   const borda = { style: D.BorderStyle.SINGLE, size: 4, color: '000000' };
   const quadro = (bl) => {
     const nCol = Math.max(...bl.rows.map(r=>r.length));
-    const wCol = Math.floor(CW_TW / nCol);
+    const fr = largurasColunas(bl.rows), xs = [0]; fr.forEach(f=>xs.push(Math.round(xs[xs.length-1]+f*CW_TW))); xs[nCol] = CW_TW;
     return new D.Table({
       width: { size: CW_TW, type: D.WidthType.DXA }, layout: D.TableLayoutType.FIXED,
-      columnWidths: Array.from({length:nCol}, (_,i)=> i<nCol-1 ? wCol : CW_TW - wCol*(nCol-1)),
+      columnWidths: Array.from({length:nCol}, (_,i)=> xs[i+1]-xs[i]),
       borders: { top:borda, bottom:borda, left:borda, right:borda, insideHorizontal:borda, insideVertical:borda },
       rows: bl.rows.map(row=>new D.TableRow({ cantSplit:true, children: row.map((runs,ci)=>{
         const span = ci===row.length-1 ? nCol - ci : 1;
-        const w = ci===row.length-1 ? CW_TW - wCol*ci : wCol;
+        const w = ci===row.length-1 ? CW_TW - xs[ci] : xs[ci+1]-xs[ci];
         return new D.TableCell({ columnSpan: span > 1 ? span : undefined, width:{ size:w, type:D.WidthType.DXA },
           margins: { left: mmTw(CEL.padX), right: mmTw(CEL.padX), top: 0, bottom: tw(CEL.depois) },
           children: [ paragrafo(par(runs, { align:'left', antes: CEL.antes })) ] });
