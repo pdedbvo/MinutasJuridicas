@@ -109,7 +109,9 @@ try {
               body: JSON.stringify({ secret: cfg.anexosSecret, acao: 'sp_download', link: prop.url, nomeArquivo: prop.arquivo, subpasta: String(code).padStart(4, '0') }) });
             const j = await res.json();
             if (!j.ok) throw new Error(j.erro || 'sem resposta');
-            const tipo = j.mimeType || (/\.pdf$/i.test(prop.arquivo) ? 'application/pdf' : /\.png$/i.test(prop.arquivo) ? 'image/png' : 'image/jpeg');
+            const nomeArq = j.nome || prop.arquivo || '';
+            const pelaExt = /\.pdf$/i.test(nomeArq) ? 'application/pdf' : /\.png$/i.test(nomeArq) ? 'image/png' : /\.jpe?g$/i.test(nomeArq) ? 'image/jpeg' : '';
+            const tipo = (j.mimeType && /^(application\/pdf|image\/(png|jpeg))/.test(j.mimeType)) ? j.mimeType.split(';')[0] : (pelaExt || j.mimeType || '');
             if (!/^(application\/pdf|image\/(png|jpeg))$/.test(tipo)) throw new Error('formato ' + tipo + ' não pode ser anexado (use PDF, PNG ou JPG)');
             anexos.push({ name: prop.arquivo, type: tipo, data: 'data:' + tipo + ';base64,' + j.base64, titulo: tituloAnexoProposta(tp) });
           } catch (e) { avisos.push('Não consegui anexar o orçamento "' + prop.arquivo + '" (' + e.message + '): anexe-o manualmente ao fim do documento.'); }
